@@ -3,6 +3,7 @@
 #include "collectivefabric/digest/crc32.hpp"
 #include "collectivefabric/foundation/errors.hpp"
 #include "collectivefabric/foundation/clock.hpp"
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -10,7 +11,12 @@
 #include <unordered_set>
 #include <set>
 #ifdef _WIN32
+#include <io.h>
+#include <process.h>
+#include <share.h>
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 namespace collectivefabric {
@@ -47,7 +53,18 @@ void write_measurement(CanonicalWriter& w, const PersistedMeasurement& m) {
 
 } // namespace
 
+PersistentState Store::recovered(PersistentState s) {
+  s.epoch = s.epoch.next();
+  s.live_boot = WorkerBootId{};
+  for (auto& m : s.measurements) m.freshness = MeasurementFreshness::REVALIDATION_REQUIRED;
+  return s;
+}
+
 std::vector<std::uint8_t> Store::encode(const PersistentState& s) {
+  // Never written what decode() refuses.
+  bool too_many = s.groups.size() > kMaxCount || s.measurements.size() > kMaxCount || s.backends.size() > kMaxCount;
+  for (const auto& g : s.groups) too_many = too_many || g.participants.size() > kMaxCount;
+  if (too_many) throw Error(ErrorCode::ENCODE, "store: too many records");
   CanonicalWriter w;
   w.u64(s.format_version);
   w.u64(s.epoch.value());
@@ -72,7 +89,7 @@ PersistentState Store::decode(std::span<const std::uint8_t> payload) {
   CanonicalReader r(payload);
   PersistentState s;
   if (!r.u64(s.format_version)) throw Error(ErrorCode::DECODE, "store: truncated format version");
-  if (s.format_version > kFormatVersion) throw Error(ErrorCode::DECODE, "store: unsupported version");
+  if (s.format_version == 0 || s.format_version > kFormatVersion) throw Error(ErrorCode::DECODE, "store: unsupported version");
   std::uint64_t epoch_v, live_boot_v;
   if (!r.u64(epoch_v) || !r.u64(live_boot_v)) throw Error(ErrorCode::DECODE, "store: truncated epoch/boot");
   s.epoch = make_generation<CoordinatorEpochTag>(epoch_v);
@@ -203,7 +220,7 @@ Sha256::Digest Store::semantic_digest(const PersistentState& s) {
 Store::SaveResult Store::save(const std::string& path, const PersistentState& s) {
   auto payload = encode(s);
   std::vector<std::uint8_t> frame;
-  frame.reserve(kHeaderBytes + payload.size());
+  frame.reserve(kHeaderBytes);
   frame.push_back(static_cast<std::uint8_t>(kMagic >> 24));
   frame.push_back(static_cast<std::uint8_t>(kMagic >> 16));
   frame.push_back(static_cast<std::uint8_t>(kMagic >> 8));
@@ -214,22 +231,45 @@ Store::SaveResult Store::save(const std::string& path, const PersistentState& s)
   for (int i = 3; i >= 0; --i) frame.push_back(static_cast<std::uint8_t>((crc >> (i * 8)) & 0xff));
   frame.insert(frame.end(), payload.begin(), payload.end());
 
-  const std::string tmp = path + ".tmp";
-  {
-    std::ofstream os(tmp, std::ios::binary | std::ios::trunc);
-    if (!os) throw Error(ErrorCode::IO, "store: cannot open temp file");
-    os.write(reinterpret_cast<const char*>(frame.data()), static_cast<std::streamsize>(frame.size()));
-    os.flush();
-    if (!os) throw Error(ErrorCode::IO, "store: write failed");
+  // The temporary name is unique, so concurrent saves never write into each other's file.
+  static std::atomic<std::uint64_t> counter{0};
+#ifdef _WIN32
+  const std::string tmp = path + "." + std::to_string(_getpid()) + "-" + std::to_string(++counter) + ".tmp";
+  std::FILE* f = _fsopen(tmp.c_str(), "wb", _SH_DENYNO);
+#else
+  const std::string tmp = path + "." + std::to_string(::getpid()) + "-" + std::to_string(++counter) + ".tmp";
+  std::FILE* f = std::fopen(tmp.c_str(), "wb");
+#endif
+  if (!f) throw Error(ErrorCode::IO, "store: cannot open temp file");
+  bool written = std::fwrite(frame.data(), 1, frame.size(), f) == frame.size();
+  written = std::fflush(f) == 0 && written;
+#ifdef _WIN32
+  written = _commit(_fileno(f)) == 0 && written;  // on the device before the rename
+#else
+  written = ::fsync(::fileno(f)) == 0 && written;
+#endif
+  written = std::fclose(f) == 0 && written;
+  if (!written) {
+    std::remove(tmp.c_str());
+    throw Error(ErrorCode::IO, "store: write failed");
   }
 #ifdef _WIN32
-  std::filesystem::path src(tmp);
-  std::filesystem::path dst(path);
-  if (!MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-    throw Error(ErrorCode::IO, "store: atomic rename failed");
+  const std::filesystem::path src(tmp);
+  const std::filesystem::path dst(path);
+  // A reader may hold the old file open for a moment.
+  for (int attempt = 0; !MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH); ++attempt) {
+    const DWORD error = GetLastError();
+    if ((error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED) || attempt == 200) {
+      std::remove(tmp.c_str());
+      throw Error(ErrorCode::IO, "store: atomic rename failed");
+    }
+    Sleep(10);
   }
 #else
-  std::filesystem::rename(tmp, path);
+  if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+    std::remove(tmp.c_str());
+    throw Error(ErrorCode::IO, "store: atomic rename failed");
+  }
 #endif
   return SaveResult{Sha256::digest(payload), frame.size()};
 }
@@ -247,7 +287,7 @@ std::pair<PersistentState, Store::SaveResult> Store::load(const std::string& pat
   if (magic != kMagic) throw Error(ErrorCode::DECODE, "store: bad magic");
   std::uint64_t version = 0;
   for (int i = 0; i < 4; ++i) version = (version << 8) | buf[4 + i];
-  if (version > kFormatVersion) throw Error(ErrorCode::DECODE, "store: unsupported version");
+  if (version == 0 || version > kFormatVersion) throw Error(ErrorCode::DECODE, "store: unsupported version");
   std::uint64_t plen = 0;
   for (int i = 0; i < 8; ++i) plen = (plen << 8) | buf[8 + i];
   if (plen != buf.size() - kHeaderBytes) throw Error(ErrorCode::DECODE, "store: payload length mismatch");

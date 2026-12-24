@@ -21,6 +21,7 @@ int run_worker(const Args& a, std::uint64_t boot, std::uint64_t stall_after) {
   std::string reason;
   Frame acc;
   if (!ch.recv(acc, reason)) { printf("WORKER group_accept failed %s\n", reason.c_str()); return 1; }
+  if (acc.kind != ProtocolMessageKind::GROUP_ACCEPT) { printf("WORKER expected GROUP_ACCEPT\n"); return 1; }
   CanonicalReader r(acc.payload);
   std::uint64_t rank, rank_count, group_id, group_gen;
   if (!(r.u64(rank) && r.u64(rank_count) && r.u64(group_id) && r.u64(group_gen))) { printf("WORKER accept decode failed\n"); return 1; }
@@ -71,6 +72,9 @@ int run_worker(const Args& a, std::uint64_t boot, std::uint64_t stall_after) {
       }
       static const float v0[4] = {1,2,3,4};
       static const float v1[4] = {10,20,30,40};
+      // The count comes from the peer; this worker only holds four floats.
+      if (d.element_count == 0 || d.element_count > 4 || d.datatype != static_cast<std::uint8_t>(Datatype::FLOAT32) ||
+          d.kind != static_cast<std::uint8_t>(CollectiveKind::ALL_REDUCE)) { printf("WORKER unsupported collective\n"); return 1; }
       const float* base = (rank == 0) ? v0 : v1;
       std::vector<std::uint8_t> bytes(reinterpret_cast<const std::uint8_t*>(base), reinterpret_cast<const std::uint8_t*>(base + d.element_count));
       AuthClaim auth; auth.epoch = d.epoch; auth.boot = boot; auth.group_gen = d.group_gen; auth.collective_gen = d.collective_gen;
@@ -93,9 +97,10 @@ int run_worker(const Args& a, std::uint64_t boot, std::uint64_t stall_after) {
       AuthClaim ra; std::span<const std::uint8_t> blob;
       if (!(rr.u64(ra.epoch) && rr.u64(ra.boot) && rr.u64(ra.group_gen) && rr.u64(ra.collective_gen) &&
             rr.u64(ra.attempt_gen) && rr.u64(ra.dispatch_gen) && rr.bytes(blob))) { printf("WORKER result decode failed\n"); return 1; }
+      if (!same_claim(ra, auth) || blob.size() != bytes.size()) { printf("WORKER result of another collective\n"); return 1; }
       const float* rv = reinterpret_cast<const float*>(blob.data());
       printf("WORKER result[0]=%f\n", rv[0]); fflush(stdout);
-      Frame comp; comp.kind = ProtocolMessageKind::COMPLETE; comp.payload = enc_simple(1, 1);
+      Frame comp; comp.kind = ProtocolMessageKind::COMPLETE; comp.payload = enc_auth(auth);
       ch.send(comp);
     } else if (in.kind == ProtocolMessageKind::GROUP_ACCEPT) {
       if (!adopt_group(in)) { printf("WORKER regroup decode failed\n"); return 1; }
@@ -118,7 +123,11 @@ int main(int argc, char** argv) {
       if (arg == flag && i + 1 < argc) return argv[++i];
       return "";
     };
-    if (arg == "--port") a.port = (unsigned short)atoi(next("--port").c_str());
+    if (arg == "--port") {
+      const auto port = collectivefabric_mp::parse_number(next("--port"), 65535);
+      if (!port || *port == 0) { printf("WORKER invalid port\n"); return 1; }
+      a.port = static_cast<unsigned short>(*port);
+    }
     else if (arg == "--name") a.name = next("--name");
     else if (arg == "--boot") boot = strtoull(next("--boot").c_str(), nullptr, 10);
     else if (arg == "--stall-after") stall_after = strtoull(next("--stall-after").c_str(), nullptr, 10);
@@ -130,5 +139,10 @@ int main(int argc, char** argv) {
     boot = static_cast<std::uint64_t>(high_resolution_clock::now().time_since_epoch().count()) ^ h;
   }
   a.phases = a.name;
-  return collectivefabric_mp::run_worker(a, boot, stall_after);
+  try {
+    return collectivefabric_mp::run_worker(a, boot, stall_after);
+  } catch (const std::exception& e) {
+    printf("WORKER error %s\n", e.what());
+    return 1;
+  }
 }

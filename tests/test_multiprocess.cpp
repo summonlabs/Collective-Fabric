@@ -57,8 +57,19 @@ static bool wait_for(const std::string& path, const std::string& needle, int sec
   return false;
 }
 
+// The number after `key` in the first line that has it.
+static std::string value_of(const std::string& path, const std::string& key) {
+  std::ifstream is(path);
+  std::string line;
+  while (std::getline(is, line)) {
+    const auto at = line.find(key);
+    if (at != std::string::npos) return std::to_string(std::strtoul(line.c_str() + at + key.size(), nullptr, 10));
+  }
+  return "0";
+}
+
 int main(int argc, char** argv) {
-  std::string coord, worker, port = "6550", state, log;
+  std::string coord, worker, port = "0", state, log;
   for (int i = 1; i < argc; ++i) {
     auto next = [&](const char* f) -> std::string { (void)f; if (i + 1 < argc) return std::string(argv[++i]); return ""; };
     std::string a = argv[i];
@@ -70,12 +81,14 @@ int main(int argc, char** argv) {
   }
   DeleteFileA(log.c_str());
   DeleteFileA(state.c_str());
+  DeleteFileA((log + ".recover").c_str());
 
   printf("MULTIPROCESS closure driver log=[%s] state=[%s]\n", log.c_str(), state.c_str());
   // 1) coordinator (closure scenario)
   Proc coord1;
   coord1.launch("\"" + coord + "\" --port " + port + " --statefile \"" + state + "\" --logfile \"" + log + "\"");
-  std::this_thread::sleep_for(std::chrono::milliseconds(400));
+  expect(wait_for(log, "COORD listening port=", 20), "coordinator listens");
+  port = value_of(log, "COORD listening port=");
 
   Proc workerA, workerB;
   workerA.launch("\"" + worker + "\" --port " + port + " --name A --boot 100 --stall-after 1");
@@ -114,17 +127,18 @@ int main(int argc, char** argv) {
 
   // 2) recovery: fresh coordinator process loads persisted state
   Proc coord2;
-  coord2.launch("\"" + coord + "\" --port " + port + " --statefile \"" + state + "\" --logfile \"" + log + ".recover\"" + " --scenario recover");
-  std::this_thread::sleep_for(std::chrono::milliseconds(400));
+  coord2.launch("\"" + coord + "\" --port 0 --statefile \"" + state + "\" --logfile \"" + log + ".recover\"" + " --scenario recover");
+  expect(wait_for(log + ".recover", "RECOVERY listening port=", 20), "recovered coordinator listens");
+  port = value_of(log + ".recover", "RECOVERY listening port=");
   Proc workerA3, workerB3;
   workerA3.launch("\"" + worker + "\" --port " + port + " --name A3 --boot 400 --stall-after 999");
   workerB3.launch("\"" + worker + "\" --port " + port + " --name B3 --boot 500 --stall-after 999");
   // The persisted final state holds both group generations, both measurements
   // and the epoch reached after the loss.
   expect(wait_for(log + ".recover", "RECOVERY loaded groups=2 measurements=2 epoch=2", 10), "final state persisted both generations at epoch 2");
-  expect(wait_for(log + ".recover", "RECOVERY_MEASUREMENTS_REVALIDATION_REQUIRED", 10), "recovered measurements require revalidation");
+  expect(wait_for(log + ".recover", "RECOVERY_MEASUREMENTS_REVALIDATION_REQUIRED forced=2", 10), "recovered measurements require revalidation");
   expect(wait_for(log + ".recover", "RECOVERY_AUTHORITY_CLEARED", 10), "recovered live authority cleared");
-  expect(wait_for(log + ".recover", "RECOVERY_ALLREDUCE_DONE", 10), "post-recovery collective executed");
+  expect(wait_for(log + ".recover", "RECOVERY_ALLREDUCE_DONE sum=11.000000", 10), "post-recovery collective executed");
   expect(wait_for(log + ".recover", "RECOVERY_DONE", 10), "recovery complete");
   workerA3.kill();
   workerB3.kill();

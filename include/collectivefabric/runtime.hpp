@@ -49,10 +49,11 @@ public:
   TopologyGeneration topology_generation() const noexcept;
 
   // ---------------- Groups -------------------------------------------------
-  // Validates and registers an immutable group. Throws on validation failure.
+  // Validates and registers an immutable group. Throws on validation failure. A newer generation
+  // supersedes the older ones: collectives still open on those fail, and none can be created there.
   const CollectiveGroup& register_group(CollectiveGroup g);
   const CollectiveGroup* find_group(CollectiveGroupId id, GroupGeneration gen) const noexcept;
-  // Member lookup by boot identity among registered groups.
+  // Member lookup by boot identity: the newest registered generation the incarnation belongs to.
   const CollectiveGroup* find_group_by_boot(CollectiveGroupId id, WorkerBootId boot) const noexcept;
 
   // ---------------- Executions --------------------------------------------
@@ -74,10 +75,13 @@ public:
   void mark_stale_collective(ExecutionId e);
 
   CollectiveState execution_state(ExecutionId e) const;
+  // Why a collective failed; nullopt when it did not.
+  std::optional<CollectiveFailure> execution_failure(ExecutionId e) const;
   const CollectivePlan* execution_plan(ExecutionId e) const;
   const CollectiveDescriptor* execution_descriptor(ExecutionId e) const;
 
   // ---------------- Measurements & health --------------------------------
+  // A known measurement is replaced only by a newer measurement generation.
   void ingest_measurement(CollectiveMeasurement m);
   std::size_t measurement_count() const;
   std::vector<MeasurementId> measurement_ids() const;
@@ -118,6 +122,7 @@ private:
   const Execution& require(ExecutionId e) const;
   // Lock-free helpers; callers must already hold mu_.
   const CollectiveGroup* find_group_unlocked(CollectiveGroupId id, GroupGeneration gen) const noexcept;
+  GroupGeneration newest_generation_unlocked(CollectiveGroupId id) const noexcept;
   void apply_quorum_unlocked(Execution& ex);
   // Closes the accounting an execution opened (reservation, active-collective
   // slot, outstanding rank contributions) when it reaches a terminal state.

@@ -28,7 +28,7 @@ int main() {
   std::vector<std::vector<std::uint8_t>> inputs;
   inputs.push_back(std::vector<std::uint8_t>(reinterpret_cast<std::uint8_t*>(a), reinterpret_cast<std::uint8_t*>(a+4)));
   inputs.push_back(std::vector<std::uint8_t>(reinterpret_cast<std::uint8_t*>(b), reinterpret_cast<std::uint8_t*>(b+4)));
-  auto mid = rt.execute_collective(eid, inputs);
+  if (rt.execute_collective(eid, inputs).is_null()) { printf("collective failed\n"); return 1; }
   auto outs = rt.outputs(eid);
   printf("state=%s result[0]=%f\n", std::string(collective_state_to_string(rt.execution_state(eid))).c_str(), ((float*)outs[0].data())[0]);
   printf("transport=HOST_STAGED (not GPUDirect/RDMA/NCCL)\n");

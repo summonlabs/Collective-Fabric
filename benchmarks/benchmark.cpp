@@ -11,6 +11,7 @@
 #include "collectivefabric/explanation.hpp"
 #include "collectivefabric/foundation/clock.hpp"
 #include <cstdio>
+#include <thread>
 #include <vector>
 #include <string>
 
@@ -92,7 +93,7 @@ int main() {
     for (std::uint64_t i=0;i<iters;++i) ReferenceEngine::execute(CollectiveKind::ALL_REDUCE, ReductionOp::SUM, Datatype::FLOAT32, N, 0, 2, spans, out);
     double nsp = ns_per_op(t0, iters);
     double bytes_per_sec = (double)(N*4*2) / (nsp/1e9);
-    printf("  allreduce_reference  %.3f us/op   %.0f ops/s   %.3f GiB/s (logical %llu bytes/op)\n", nsp/1000.0, 1e9/nsp, bytes_per_sec/1e9, (unsigned long long)(N*4*2));
+    printf("  allreduce_reference  %.3f us/op   %.0f ops/s   %.3f GiB/s (logical %llu bytes/op)\n", nsp/1000.0, 1e9/nsp, bytes_per_sec/(1024.0*1024.0*1024.0), (unsigned long long)(N*4*2));
   }
 
   // all-gather reference
@@ -163,16 +164,18 @@ int main() {
   {
     const std::uint64_t iters = 20000;
     auto t0 = clock::steady_ns();
-    for (std::uint64_t i=0;i<iters;++i) { auto p = pl.plan(pin); (void)p; }
+    std::vector<std::thread> planners;
+    for (int t=0;t<4;++t) planners.emplace_back([&]() { for (std::uint64_t i=0;i<iters/4;++i) { auto p = pl.plan(pin); (void)p; } });
+    for (auto& t : planners) t.join();
     double nsp = ns_per_op(t0, iters);
-    printf("  concurrent_planning  %.3f us/op   %.0f ops/s\n", nsp/1000.0, 1e9/nsp);
+    printf("  concurrent_planning (4 threads)  %.3f us/op   %.0f ops/s\n", nsp/1000.0, 1e9/nsp);
   }
 
   // measurement ingestion
   {
     const std::uint64_t iters = 20000;
     auto t0 = clock::steady_ns();
-    for (std::uint64_t i=0;i<iters;++i){ CollectiveMeasurement m; m.id=MeasurementId(i%1000); m.collective=CollectiveId(1); rt.ingest_measurement(std::move(m)); }
+    for (std::uint64_t i=0;i<iters;++i){ CollectiveMeasurement m; m.id=MeasurementId(1+i%1000); m.measurement_generation=MeasurementGeneration(1+i/1000); m.collective=CollectiveId(1); rt.ingest_measurement(std::move(m)); }
     double nsp = ns_per_op(t0, iters);
     printf("  measurement_ingest  %.3f us/op   %.0f ops/s\n", nsp/1000.0, 1e9/nsp);
   }

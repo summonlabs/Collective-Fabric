@@ -86,6 +86,9 @@ public:
     if (!has_device(link.source_device) || !has_device(link.dest_device)) {
       throw Error(ErrorCode::VALIDATION, "add_link: unknown device");
     }
+    if (node_of(link.source_device) != link.source_node || node_of(link.dest_device) != link.dest_node) {
+      throw Error(ErrorCode::VALIDATION, "add_link: device is not on the named node");
+    }
     link.snapshot_generation = generation_;
     links_.push_back(std::move(link));
   }
@@ -115,14 +118,20 @@ public:
 
   // Best known link between two devices, preferring measured over nominal.
   std::optional<LinkCapability> link_between(DeviceId a, DeviceId b) const noexcept {
+    // Several links may join the pair: a measured one goes before a nominal one, then the faster one.
+    std::optional<LinkCapability> best;
+    int best_kind = 0;  // 0 unknown, 1 nominal, 2 measured
     for (const auto& l : links_) {
-      if ((l.source_device == a && l.dest_device == b) || (l.source_device == b && l.dest_device == a)) {
-        if (l.measured.is_known()) return l.measured;
-        if (l.nominal.is_known()) return l.nominal;
-        return LinkCapability{};
+      if (!((l.source_device == a && l.dest_device == b) || (l.source_device == b && l.dest_device == a))) continue;
+      const int kind = l.measured.is_known() ? 2 : l.nominal.is_known() ? 1 : 0;
+      const LinkCapability c = kind == 2 ? l.measured : kind == 1 ? l.nominal : LinkCapability{};
+      if (!best || kind > best_kind ||
+          (kind == best_kind && c.bandwidth_bytes_per_sec.value_or(0) > best->bandwidth_bytes_per_sec.value_or(0))) {
+        best = c;
+        best_kind = kind;
       }
     }
-    return std::nullopt;
+    return best;
   }
 
   // Lowest link class (most local) connecting two devices, if any.
@@ -154,12 +163,12 @@ public:
     return count;
   }
 
-  // Deterministic canonical digest of the topology snapshot.
+  // Deterministic canonical digest of the topology snapshot. The time it was taken is not part of
+  // what it says.
   Sha256::Digest digest() const {
     CanonicalWriter w;
     w.u64(generation_.value());
     w.u8(static_cast<std::uint8_t>(provenance_));
-    w.u64(created_utc_ns_);
     w.u64(nodes_.size());
     for (const auto& n : nodes_) {
       w.u64(n.id.raw());

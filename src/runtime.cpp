@@ -39,6 +39,30 @@ const CollectiveGroup& Runtime::register_group(CollectiveGroup g) {
   std::lock_guard<std::mutex> l(mu_);
   auto key = std::make_pair(g.id(), g.generation());
   if (groups_.count(key)) throw Error(ErrorCode::ALREADY_EXISTS, "group generation already registered");
+  const auto newest = newest_generation_unlocked(g.id());
+  if (!newest.is_null() && newest < g.generation()) {
+    accounting_.reconfiguration_recorded();
+    for (auto& [eid, ex] : executions_) {
+      (void)eid;
+      if (ex.descriptor.group_id() != g.id() || !ex.lifecycle.can_transition_to(CollectiveState::FAILED)) continue;
+      ex.lifecycle.transition_to(CollectiveState::FAILED);
+      CollectiveFailure f;
+      f.class_ = FailureClass::RECONFIGURATION_REQUIRED;
+      f.collective = ex.collective_id;
+      f.collective_generation = ex.descriptor.collective_generation();
+      f.attempt = ex.attempt;
+      f.attempt_generation = ex.attempt_generation;
+      f.side_effects_may_have_occurred = !ex.dispatch.is_null();
+      f.retry_permitted = true;
+      f.reconfiguration_required = true;
+      f.prior_results_invalid = true;
+      f.observed_utc_ns = clock::wall_ns();
+      f.narrative = "group generation was superseded";
+      ex.failure = std::move(f);
+      accounting_.failed_bytes(ex.descriptor.element_byte_count());
+      close_accounting_unlocked(ex, false);
+    }
+  }
   auto [it, _] = groups_.emplace(key, std::move(g));
   return it->second;
 }
@@ -48,14 +72,24 @@ const CollectiveGroup* Runtime::find_group(CollectiveGroupId id, GroupGeneration
 }
 const CollectiveGroup* Runtime::find_group_by_boot(CollectiveGroupId id, WorkerBootId boot) const noexcept {
   std::lock_guard<std::mutex> l(mu_);
+  const CollectiveGroup* newest = nullptr;  // generations are visited in ascending order
   for (const auto& [key, g] : groups_) {
-    if (key.first == id && g.is_live_authority(boot)) return &g;
+    if (key.first == id && g.is_live_authority(boot)) newest = &g;
   }
-  return nullptr;
+  return newest;
 }
 const CollectiveGroup* Runtime::find_group_unlocked(CollectiveGroupId id, GroupGeneration gen) const noexcept {
   auto it = groups_.find(std::make_pair(id, gen));
   return it == groups_.end() ? nullptr : &it->second;
+}
+
+GroupGeneration Runtime::newest_generation_unlocked(CollectiveGroupId id) const noexcept {
+  GroupGeneration newest;
+  for (const auto& [key, g] : groups_) {
+    (void)g;
+    if (key.first == id) newest = key.second;
+  }
+  return newest;
 }
 
 ExecutionId Runtime::create_collective(CollectiveDescriptor d) {
@@ -66,7 +100,18 @@ ExecutionId Runtime::create_collective(CollectiveDescriptor d) {
   if (!groups_.count(std::make_pair(d.group_id(), d.group_generation()))) {
     throw Error(ErrorCode::VALIDATION, "collective references an unknown group generation");
   }
+  if (d.group_generation() < newest_generation_unlocked(d.group_id())) {
+    accounting_.stale_message_rejected();
+    throw Error(ErrorCode::STALE_AUTHORITY, "collective references a superseded group generation");
+  }
+  const auto& grp = groups_.at(std::make_pair(d.group_id(), d.group_generation()));
+  if (grp.lifecycle() == GroupLifecycle::FAILED || grp.lifecycle() == GroupLifecycle::RETIRED ||
+      grp.lifecycle() == GroupLifecycle::RECONFIGURING) {
+    throw Error(ErrorCode::LIFECYCLE, "group cannot run collectives in lifecycle " + std::string(group_lifecycle_to_string(grp.lifecycle())));
+  }
   d.validate();
+  if (d.has_root() && d.root().raw() >= grp.rank_count()) throw Error(ErrorCode::VALIDATION, "root is not a rank of the group");
+  (void)d.aggregate_byte_count(grp.rank_count());  // overflow check
   ExecutionId eid(next_id_++);
   Execution ex;
   ex.descriptor = std::move(d);
@@ -80,21 +125,42 @@ ExecutionId Runtime::create_collective(CollectiveDescriptor d) {
 CollectivePlan Runtime::plan_collective(ExecutionId e, const PlannerInput& in) {
   std::lock_guard<std::mutex> l(mu_);
   auto& ex = require(e);
-  ex.lifecycle.transition_to(CollectiveState::PLANNED);
+  auto lifecycle = ex.lifecycle;
+  lifecycle.transition_to(CollectiveState::PLANNED);
+  // The plan is made for the group the collective is bound to, on the topology and a backend this
+  // runtime knows; a collective without a plan does not advance.
+  const auto* grp = find_group_unlocked(ex.descriptor.group_id(), ex.descriptor.group_generation());
+  if (in.group && (!grp || in.group->id() != grp->id() || in.group->generation() != grp->generation())) {
+    throw Error(ErrorCode::VALIDATION, "planner input names another group generation than the collective");
+  }
+  if (in.topology && topology_ && in.topology->generation() != topology_->generation()) {
+    accounting_.stale_message_rejected();
+    throw Error(ErrorCode::STALE_AUTHORITY, "planner input carries another topology generation than the adopted one");
+  }
+  if (in.backend && !backends_.count(in.backend->id)) throw Error(ErrorCode::NOT_FOUND, "planner input names an unknown backend");
   Planner pl;
   PlannerInput pin = in;
   pin.descriptor = &ex.descriptor;
+  pin.group = grp;
+  if (!pin.path_health && !health_.generation.is_null()) {
+    pin.path_health = health_.state;
+    pin.path_health_generation = health_.generation;
+  }
   ex.plan = pl.plan(pin);
+  ex.lifecycle = lifecycle;
   return ex.plan;
 }
 
 ReservationId Runtime::reserve_collective(ExecutionId e) {
   std::lock_guard<std::mutex> l(mu_);
   auto& ex = require(e);
-  ex.lifecycle.transition_to(CollectiveState::RESERVED);
-  auto bytes = ex.descriptor.element_byte_count();
-  ex.reservation = ReservationId(next_id_++);
-  accounting_.reserve(ex.reservation, bytes);
+  auto lifecycle = ex.lifecycle;
+  lifecycle.transition_to(CollectiveState::RESERVED);
+  const auto bytes = ex.descriptor.element_byte_count();
+  const ReservationId reservation(next_id_++);
+  accounting_.reserve(reservation, bytes);  // may refuse; the collective then stays as it was
+  ex.lifecycle = lifecycle;
+  ex.reservation = reservation;
   accounting_.collective_started();
   ex.accounting_open = true;
   return ex.reservation;
@@ -123,8 +189,9 @@ void Runtime::close_accounting_unlocked(Execution& ex, bool aborted) {
 }
 
 std::uint64_t Runtime::per_rank_bytes(const CollectiveDescriptor& d, std::uint64_t rank_count) const {
-  const bool aggregate = (d.kind() == CollectiveKind::ALL_GATHER || d.kind() == CollectiveKind::REDUCE_SCATTER);
-  return aggregate ? d.aggregate_byte_count(rank_count) : d.element_byte_count();
+  // What one rank contributes: a block per rank to scatter, nothing to a barrier, else its payload.
+  if (d.kind() == CollectiveKind::BARRIER) return 0;
+  return d.kind() == CollectiveKind::REDUCE_SCATTER ? d.aggregate_byte_count(rank_count) : d.element_byte_count();
 }
 
 MeasurementId Runtime::execute_collective(ExecutionId e, std::vector<std::vector<std::uint8_t>> inputs) {
@@ -140,7 +207,7 @@ MeasurementId Runtime::execute_collective(ExecutionId e, std::vector<std::vector
   bool started = false;  // this call moved the execution to RUNNING
   try {
     if (!grp) throw Error(ErrorCode::VALIDATION, "execute: group not found");
-    if (inputs.size() < rank_count) throw Error(ErrorCode::VALIDATION, "execute: missing rank inputs");
+    if (inputs.size() != rank_count) throw Error(ErrorCode::VALIDATION, "execute: one input per rank is required");
     const std::uint64_t expected = per_rank_bytes(*d, rank_count);
     for (std::uint64_t r = 0; r < rank_count; ++r)
       if (inputs[r].size() != expected) throw Error(ErrorCode::VALIDATION, "execute: rank input size mismatch");
@@ -155,14 +222,13 @@ MeasurementId Runtime::execute_collective(ExecutionId e, std::vector<std::vector
     }
     ReferenceEngine::execute(d->kind(), d->reduction(), d->datatype(), d->element_count(), root, rank_count, spans, outputs);
   } catch (const std::exception& err) {
-    failure.class_ = FailureClass::WORKER_DEATH;  // placeholder; refined below
-    failure.class_ = FailureClass::UNKNOWN;
+    const auto* known = dynamic_cast<const Error*>(&err);
+    failure.class_ = known && known->code() == ErrorCode::VALIDATION ? FailureClass::VALIDATION : FailureClass::UNKNOWN;
     failure.collective = d->collective_id();
     failure.collective_generation = d->collective_generation();
-    failure.attempt = AttemptId{};
     failure.observed_utc_ns = clock::wall_ns();
     failure.narrative = err.what();
-    failure.side_effects_may_have_occurred = true;
+    failure.side_effects_may_have_occurred = started;
     ok = false;
   }
 
@@ -177,16 +243,22 @@ MeasurementId Runtime::execute_collective(ExecutionId e, std::vector<std::vector
     const bool in_flight_elsewhere = !started && (st == CollectiveState::RUNNING || st == CollectiveState::COMPLETING);
     if (in_flight_elsewhere || !ex.lifecycle.can_transition_to(CollectiveState::FAILED)) return MeasurementId{};
     ex.lifecycle.transition_to(CollectiveState::FAILED);
+    failure.attempt = ex.attempt;
+    failure.attempt_generation = ex.attempt_generation;
     ex.failure = failure;
     accounting_.failed_bytes(d->element_byte_count());
     close_accounting_unlocked(ex, false);
     return MeasurementId{};
   }
+  // Aborted, cancelled, failed or superseded while it ran: that outcome stands, and neither the
+  // result nor a measurement of success is published.
+  if (ex.lifecycle.state() == CollectiveState::RUNNING) ex.lifecycle.transition_to(CollectiveState::COMPLETING);
+  if (ex.lifecycle.state() != CollectiveState::COMPLETING) return MeasurementId{};
   for (std::uint64_t r = 0; r < rank_count; ++r) ex.rank_completions[RankId(r)] = true;
   ex.outputs = std::move(outputs);
-  try { ex.lifecycle.transition_to(CollectiveState::COMPLETING); } catch (const Error&) {}
   apply_quorum_unlocked(ex);
   CollectiveMeasurement m;
+  while (measurements_.count(MeasurementId(next_id_))) ++next_id_;  // ingested ones carry ids of their own
   m.id = MeasurementId(next_id_++);
   m.collective = ex.collective_id;
   m.collective_generation = ex.descriptor.collective_generation();
@@ -214,8 +286,6 @@ MeasurementId Runtime::execute_collective(ExecutionId e, std::vector<std::vector
   }
   measurements_[m.id] = m;
   ex.measurement = m.id;
-  auto cb = checked_mul(m.payload_bytes, rank_count);
-  accounting_.completed_bytes(cb ? *cb : 0);
   return m.id;
 }
 
@@ -280,6 +350,11 @@ CollectiveState Runtime::execution_state(ExecutionId e) const {
   std::lock_guard<std::mutex> l(mu_);
   return require(e).lifecycle.state();
 }
+std::optional<CollectiveFailure> Runtime::execution_failure(ExecutionId e) const {
+  std::lock_guard<std::mutex> l(mu_);
+  return require(e).failure;
+}
+
 const CollectivePlan* Runtime::execution_plan(ExecutionId e) const {
   std::lock_guard<std::mutex> l(mu_);
   auto& ex = require(e);
@@ -297,6 +372,12 @@ std::vector<std::vector<std::uint8_t>> Runtime::outputs(ExecutionId e) const {
 
 void Runtime::ingest_measurement(CollectiveMeasurement m) {
   std::lock_guard<std::mutex> l(mu_);
+  if (m.id.is_null()) throw Error(ErrorCode::VALIDATION, "measurement requires an id");
+  const auto it = measurements_.find(m.id);
+  if (it != measurements_.end() && !(it->second.measurement_generation < m.measurement_generation)) {
+    accounting_.stale_message_rejected();
+    throw Error(ErrorCode::STALE_AUTHORITY, "measurement generation is not newer than the recorded one");
+  }
   measurements_[m.id] = std::move(m);
 }
 std::size_t Runtime::measurement_count() const {
@@ -367,7 +448,9 @@ void Runtime::apply_quorum_unlocked(Execution& ex) {
   }
   if (done == grp->rank_count()) {
     if (ex.lifecycle.state() == CollectiveState::COMPLETING) {
-      try { ex.lifecycle.transition_to(CollectiveState::SUCCEEDED); } catch (const Error&) {}
+      ex.lifecycle.transition_to(CollectiveState::SUCCEEDED);
+      const auto bytes = checked_mul(ex.descriptor.element_byte_count(), grp->rank_count());
+      accounting_.completed_bytes(bytes.value_or(0));
       close_accounting_unlocked(ex, false);
     }
   }

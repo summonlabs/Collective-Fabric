@@ -3,6 +3,7 @@
 // negative; duplicate release/completion is detected and rejected; teardown
 // must close active and reserved accounting to zero.
 #include "collectivefabric/foundation/identifier.hpp"
+#include "collectivefabric/foundation/checked.hpp"
 #include "collectivefabric/foundation/errors.hpp"
 #include <cstdint>
 #include <map>
@@ -37,8 +38,10 @@ public:
   void reserve(ReservationId res, std::uint64_t bytes) {
     std::lock_guard<std::mutex> l(mu_);
     if (reservations_.count(res)) throw Error(ErrorCode::ALREADY_EXISTS, "accounting: duplicate reservation id");
+    const auto total = checked_add(reserved_bytes_, bytes);
+    if (!total) throw Error(ErrorCode::ARITHMETIC_OVERFLOW, "accounting: reserved bytes overflow");
     reservations_.emplace(res, bytes);
-    reserved_bytes_ += bytes;
+    reserved_bytes_ = *total;
   }
   // Release a reservation. Unknown/duplicate release rejected; never negative.
   void release(ReservationId res) {

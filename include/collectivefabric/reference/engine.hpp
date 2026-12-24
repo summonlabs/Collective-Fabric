@@ -9,6 +9,7 @@
 #include "collectivefabric/foundation/enums.hpp"
 #include "collectivefabric/foundation/errors.hpp"
 #include "collectivefabric/foundation/checked.hpp"
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -38,12 +39,19 @@ public:
     if (dt_size == 0) throw Error(ErrorCode::VALIDATION, "reference engine: unknown datatype size");
     auto per = checked_mul(element_count, dt_size);
     if (!per) throw Error(ErrorCode::ARITHMETIC_OVERFLOW, "reference engine: element_count*datatype_size overflow");
+    // No buffer can be larger than this, whatever the counts say.
+    constexpr std::uint64_t kMaxBuffer = static_cast<std::uint64_t>(std::numeric_limits<std::ptrdiff_t>::max());
+    if (*per > kMaxBuffer) throw Error(ErrorCode::ARITHMETIC_OVERFLOW, "reference engine: payload exceeds addressable memory");
     const std::size_t per_bytes = static_cast<std::size_t>(*per);
 
     auto need_total = checked_mul(per_bytes, rank_count);
     if (!need_total) throw Error(ErrorCode::ARITHMETIC_OVERFLOW, "reference engine: rank_count*per_bytes overflow");
+    if (*need_total > kMaxBuffer) throw Error(ErrorCode::ARITHMETIC_OVERFLOW, "reference engine: payload exceeds addressable memory");
     const std::size_t total_bytes = static_cast<std::size_t>(*need_total);
 
+    if (!reduction_is_applicable(kind, op)) {
+      throw Error(ErrorCode::VALIDATION, "reference engine: reduction operation does not fit the collective");
+    }
     if (rank_count == 0) throw Error(ErrorCode::VALIDATION, "reference engine: collective has no ranks");
     outputs.assign(rank_count, std::vector<std::uint8_t>());
     switch (kind) {
@@ -149,7 +157,9 @@ private:
   }
 
   static std::int32_t op32(std::int32_t a, std::int32_t b, ReductionOp op) {
-    switch (op) { case ReductionOp::SUM: return a + b; case ReductionOp::PRODUCT: return a * b;
+    const auto ua = static_cast<std::uint32_t>(a), ub = static_cast<std::uint32_t>(b);  // wraps, defined
+    switch (op) { case ReductionOp::SUM: return static_cast<std::int32_t>(ua + ub);
+      case ReductionOp::PRODUCT: return static_cast<std::int32_t>(ua * ub);
       case ReductionOp::MIN: return a < b ? a : b; case ReductionOp::MAX: return a > b ? a : b; default: return b; }
   }
   static std::uint32_t op32(std::uint32_t a, std::uint32_t b, ReductionOp op) {
@@ -157,7 +167,8 @@ private:
       case ReductionOp::MIN: return a < b ? a : b; case ReductionOp::MAX: return a > b ? a : b; default: return b; }
   }
   static std::uint64_t op64(std::int64_t a, std::int64_t b, ReductionOp op) {
-    switch (op) { case ReductionOp::SUM: return static_cast<std::uint64_t>(a + b); case ReductionOp::PRODUCT: return static_cast<std::uint64_t>(a * b);
+    const auto ua = static_cast<std::uint64_t>(a), ub = static_cast<std::uint64_t>(b);  // wraps, defined
+    switch (op) { case ReductionOp::SUM: return ua + ub; case ReductionOp::PRODUCT: return ua * ub;
       case ReductionOp::MIN: return static_cast<std::uint64_t>(a < b ? a : b); case ReductionOp::MAX: return static_cast<std::uint64_t>(a > b ? a : b); default: return static_cast<std::uint64_t>(b); }
   }
   static std::uint64_t op64(std::uint64_t a, std::uint64_t b, ReductionOp op) {

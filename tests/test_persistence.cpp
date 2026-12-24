@@ -60,7 +60,7 @@ int main() {
 
   // corruption / checksum mismatch
   Store::save("corrupt.bin", s);
-  { std::fstream f("corrupt.bin", std::ios::in | std::ios::out | std::ios::binary); f.seekg(0, std::ios::end); auto len = f.tellg(); f.seekg(20, std::ios::beg); char c; f.read(&c,1); c ^= 0x55; f.seekp(20, std::ios::beg); f.write(&c,1); }
+  { std::fstream f("corrupt.bin", std::ios::in | std::ios::out | std::ios::binary); f.seekg(20, std::ios::beg); char c; f.read(&c,1); c ^= 0x55; f.seekp(20, std::ios::beg); f.write(&c,1); }
   CF_CHECK_THROWS(Store::load("corrupt.bin"));
 
   // bad magic

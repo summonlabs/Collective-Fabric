@@ -1,4 +1,4 @@
-set(CF_TEST_PORT 6550)
+if(TARGET collective-fabric-coordinator)
 add_executable(test_multiprocess test_multiprocess.cpp)
 target_link_libraries(test_multiprocess PRIVATE collectivefabric)
 collectivefabric_enable_warnings(test_multiprocess)
@@ -6,9 +6,22 @@ add_test(NAME multiprocess
     COMMAND test_multiprocess
     --coord $<TARGET_FILE:collective-fabric-coordinator>
     --worker $<TARGET_FILE:collective-fabric-worker>
-    --port ${CF_TEST_PORT}
     --state ${CMAKE_CURRENT_BINARY_DIR}/mp_state.bin
     --log ${CMAKE_CURRENT_BINARY_DIR}/mp_log.txt)
+endif()
+
+add_executable(test_contract test_contract.cpp)
+target_link_libraries(test_contract PRIVATE collectivefabric)
+collectivefabric_enable_warnings(test_contract)
+add_test(NAME test_contract COMMAND test_contract)
+
+if(TARGET collective-fabric-cli)
+  add_test(NAME cli_simulate COMMAND collective-fabric-cli simulate)
+  add_test(NAME cli_all_gather COMMAND collective-fabric-cli execute-reference ALL_GATHER INT64 4)
+  add_test(NAME cli_broadcast_plan COMMAND collective-fabric-cli plan BROADCAST BYTE 4)
+  add_test(NAME cli_unknown_kind COMMAND collective-fabric-cli plan NO_SUCH_KIND FLOAT32 4)
+  set_tests_properties(cli_unknown_kind PROPERTIES WILL_FAIL TRUE)
+endif()
 
 add_executable(test_identity test_identity.cpp)
 target_link_libraries(test_identity PRIVATE collectivefabric)

@@ -24,7 +24,7 @@ std::uint64_t get_u64(const std::uint8_t* p) {
 
 std::vector<std::uint8_t> Protocol::encode(const Frame& f) {
   std::vector<std::uint8_t> out;
-  out.reserve(COLLECTIVEFABRIC_PROTOCOL_HEADER + f.payload.size());
+  out.reserve(COLLECTIVEFABRIC_PROTOCOL_HEADER);
   put_u32(out, COLLECTIVEFABRIC_PROTOCOL_MAGIC);
   put_u16(out, f.version);
   put_u16(out, static_cast<std::uint16_t>(f.kind));

@@ -56,7 +56,7 @@ int main() {
     .membership_generation(MembershipGeneration(1)).topology_generation(TopologyGeneration(1)).lifecycle(GroupLifecycle::READY)
     .add_participant(ParticipantId(10), WorkerId(1), WorkerBootId(100), NodeId(1), DeviceId(1), BackendGeneration(1), RankId(0))
     .add_participant(ParticipantId(20), WorkerId(2), WorkerBootId(200), NodeId(1), DeviceId(2), BackendGeneration(1), RankId(1)).build();
-  CF_CHECK(g.digest() == g7.digest());
+  CF_CHECK(dig1 == g7.digest());
   (void)gb7;
 
   // membership change -> new generation, immutable

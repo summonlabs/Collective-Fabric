@@ -36,6 +36,9 @@ target_include_directories(collectivefabric PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>)
 set_target_properties(collectivefabric PROPERTIES POSITION_INDEPENDENT_CODE ON)
+set(THREADS_PREFER_PTHREAD_FLAG ON)
+find_package(Threads REQUIRED)
+target_link_libraries(collectivefabric PUBLIC Threads::Threads)
 
 # Warning policy: zero project-source warnings.
 function(collectivefabric_enable_warnings tgt)

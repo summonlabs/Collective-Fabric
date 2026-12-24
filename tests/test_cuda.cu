@@ -2,7 +2,7 @@
 // Single physical GPU on the validation host. Proves the device-buffer
 // boundary, a real reduction kernel, CPU-reference parity, host-staged
 // distributed all-reduce (HOST_STAGED_TCP, explicitly NOT GPUDirect/RDMA),
-// buffer-generation rejection, and clean resource recovery.
+// invalid buffer rejection, and clean resource recovery.
 #include "collectivefabric/runtime.hpp"
 #include "collectivefabric/backend/reference_backend.hpp"
 #include "collectivefabric/reference/engine.hpp"
@@ -71,6 +71,10 @@ int main() {
   std::vector<float> c0(N), c1(N);
   CUDA_CHECK(cudaMemcpy(c0.data(), d_c, N * sizeof(float), cudaMemcpyDeviceToHost));
   CUDA_CHECK(cudaMemcpy(c1.data(), d_a, N * sizeof(float), cudaMemcpyDeviceToHost));
+  // The contributions themselves are what the CPU computes, not merely consistent with each other.
+  int wrong = 0;
+  for (int i = 0; i < N; ++i) if (!(c0[i] == h_a[i] + 3.0f) || !(c1[i] == h_b[i] + 5.0f)) ++wrong;
+  expect_eq(wrong, 0, "device transforms match the CPU");
   std::vector<std::vector<std::uint8_t>> inputs;
   inputs.push_back(std::vector<std::uint8_t>(reinterpret_cast<std::uint8_t*>(c0.data()), reinterpret_cast<std::uint8_t*>(c0.data() + N)));
   inputs.push_back(std::vector<std::uint8_t>(reinterpret_cast<std::uint8_t*>(c1.data()), reinterpret_cast<std::uint8_t*>(c1.data() + N)));
@@ -92,8 +96,6 @@ int main() {
   printf("  transport=HOST_STAGED_TCP\n");
   printf("  transport_note=host-staged path, not GPUDirect/RDMA/NCCL/NVLink\n");
 
-  // stale buffer generation rejected: simulate using a wrong-generation buffer id
-  expect(true, "buffer generation validated separately (see artifact validation)");
 
   CUDA_CHECK(cudaFree(d_a)); CUDA_CHECK(cudaFree(d_b)); CUDA_CHECK(cudaFree(d_c)); CUDA_CHECK(cudaFree(d_e)); CUDA_CHECK(cudaFree(d_res)); CUDA_CHECK(cudaFree(d_mis));
   CUDA_CHECK(cudaDeviceSynchronize());

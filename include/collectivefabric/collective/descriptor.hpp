@@ -92,21 +92,25 @@ public:
   // Validate operation/datatype compatibility and structural size properties.
   // Throws Error(VALIDATION) on any invalid combination.
   void validate() const {
+    if (kind_ > CollectiveKind::REDUCE_SCATTER || reduction_ > ReductionOp::NONE) {
+      throw Error(ErrorCode::VALIDATION, "invalid collective kind or reduction operation");
+    }
     if (kind_ == CollectiveKind::REDUCE || kind_ == CollectiveKind::ALL_REDUCE ||
         kind_ == CollectiveKind::REDUCE_SCATTER) {
       if (reduction_ == ReductionOp::NONE) {
         throw Error(ErrorCode::VALIDATION, "reduction collective requires a reduction operation");
       }
-    } else if (kind_ == CollectiveKind::BARRIER || kind_ == CollectiveKind::BROADCAST) {
-      if (reduction_ != ReductionOp::NONE) {
-        throw Error(ErrorCode::VALIDATION, "barrier/broadcast must not carry a reduction operation");
-      }
+    } else if (reduction_ != ReductionOp::NONE) {
+      throw Error(ErrorCode::VALIDATION, "barrier/broadcast/all-gather must not carry a reduction operation");
     }
     if (datatype_ == static_cast<Datatype>(0xff)) {
       throw Error(ErrorCode::VALIDATION, "invalid datatype");
     }
     if (datatype_size_bytes(datatype_) == 0) {
       throw Error(ErrorCode::VALIDATION, "datatype has no known byte size");
+    }
+    if (!datatype_is_supported(kind_, datatype_)) {
+      throw Error(ErrorCode::VALIDATION, "datatype cannot be reduced");
     }
     if (kind_ == CollectiveKind::BARRIER) {
       // barrier carries no payload

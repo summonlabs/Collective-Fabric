@@ -67,7 +67,15 @@ public:
     return false;
   }
 
-  void set_lifecycle(GroupLifecycle l) noexcept { lifecycle_ = l; }
+  // Guarded: a malformed transition throws Error(LIFECYCLE) and changes nothing.
+  void set_lifecycle(GroupLifecycle l) {
+    if (l == lifecycle_) return;
+    if (!lifecycle_allowed(lifecycle_, l)) {
+      throw Error(ErrorCode::LIFECYCLE, "illegal group lifecycle transition " +
+          std::string(group_lifecycle_to_string(lifecycle_)) + " -> " + std::string(group_lifecycle_to_string(l)));
+    }
+    lifecycle_ = l;
+  }
 
   // Deterministic canonical digest of the group definition.
   Sha256::Digest digest() const {
@@ -94,6 +102,22 @@ public:
   }
 
 private:
+  static bool lifecycle_allowed(GroupLifecycle from, GroupLifecycle to) noexcept {
+    switch (from) {
+      case GroupLifecycle::CREATING:
+        return to == GroupLifecycle::READY || to == GroupLifecycle::FAILED || to == GroupLifecycle::RETIRED;
+      case GroupLifecycle::READY:
+      case GroupLifecycle::DEGRADED:
+      case GroupLifecycle::RECONFIGURING:
+        return to != GroupLifecycle::CREATING;
+      case GroupLifecycle::FAILED:
+        return to == GroupLifecycle::RECONFIGURING || to == GroupLifecycle::RETIRED;
+      case GroupLifecycle::RETIRED:
+        return false;
+    }
+    return false;
+  }
+
   CollectiveGroupId id_;
   GroupGeneration generation_;
   MembershipGeneration membership_;
@@ -139,7 +163,12 @@ public:
   // Build and validate. Throws Error(VALIDATION) on any invalid structure.
   CollectiveGroup build() {
     // Deterministic dense rank assignment.
-    if (!std::all_of(explicit_rank_.begin(), explicit_rank_.end(), [](bool given) { return given; })) {
+    const auto given = std::count(explicit_rank_.begin(), explicit_rank_.end(), true);
+    if (given != 0 && given != static_cast<std::ptrdiff_t>(explicit_rank_.size())) {
+      // Assigning the rest would have to replace or guess ranks.
+      throw Error(ErrorCode::VALIDATION, "either all participants carry an explicit rank or none");
+    }
+    if (given == 0) {
       // not all explicitly ranked: assign by sorted participant id
       std::vector<Participant> sorted = participants_;
       std::sort(sorted.begin(), sorted.end(), [](const Participant& a, const Participant& b) { return a.id < b.id; });
@@ -158,6 +187,7 @@ public:
 
 private:
   void validate() const {
+    if (id_.is_null() || generation_.is_null()) throw Error(ErrorCode::VALIDATION, "group requires an id and a generation");
     if (participants_.empty()) throw Error(ErrorCode::VALIDATION, "group has zero participants");
     if (membership_.is_null()) throw Error(ErrorCode::VALIDATION, "group requires a membership generation");
     if (topology_.is_null()) throw Error(ErrorCode::VALIDATION, "group requires a topology generation");
@@ -166,14 +196,16 @@ private:
       for (std::size_t j = i + 1; j < participants_.size(); ++j) {
         if (participants_[i].id == participants_[j].id) throw Error(ErrorCode::VALIDATION, "duplicate ParticipantId");
         if (participants_[i].rank == participants_[j].rank) throw Error(ErrorCode::VALIDATION, "duplicate RankId");
-        if (participants_[i].worker == participants_[j].worker && participants_[i].boot == participants_[j].boot)
-          throw Error(ErrorCode::VALIDATION, "duplicate boot identity");
+        // One worker cannot take part as two incarnations, nor one incarnation as two workers.
+        if (participants_[i].worker == participants_[j].worker || participants_[i].boot == participants_[j].boot)
+          throw Error(ErrorCode::VALIDATION, "duplicate or conflicting boot identity");
       }
     // dense ranks 0..n-1
     for (std::size_t i = 0; i < participants_.size(); ++i)
       if (participants_[i].rank.raw() != i) throw Error(ErrorCode::VALIDATION, "rank hole or non-dense rank representation");
     // conflicting boot identities within a participant
     for (const auto& p : participants_) {
+      if (p.id.is_null()) throw Error(ErrorCode::VALIDATION, "participant requires an id");
       if (p.worker.is_null() || p.boot.is_null()) throw Error(ErrorCode::VALIDATION, "participant requires worker and boot identity");
     }
   }

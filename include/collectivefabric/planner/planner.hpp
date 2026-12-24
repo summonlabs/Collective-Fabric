@@ -21,6 +21,7 @@ struct PlannerInput {
   const Topology* topology = nullptr;
   const BackendCapabilities* backend = nullptr;
   std::optional<HealthState> path_health;             // collective-path health
+  HealthGeneration path_health_generation;            // generation of that health observation
   std::optional<std::uint64_t> measured_bandwidth_bytes_per_sec;
   std::optional<std::uint64_t> measured_latency_ns;
   bool deterministic_preference = true;

@@ -95,6 +95,10 @@ public:
   static PersistentState decode(std::span<const std::uint8_t> payload);
   static Sha256::Digest semantic_digest(const PersistentState& s);
 
+  // What a restarted coordinator may take over from a loaded state: the epoch starts anew, no
+  // incarnation is live, and physical measurements require revalidation.
+  static PersistentState recovered(PersistentState s);
+
   // Save to path with atomic temp -> flush -> close -> rename.
   static SaveResult save(const std::string& path, const PersistentState& s);
   // Load and verify magic/version/length/checksum. Throws Error(DECODE/IO).

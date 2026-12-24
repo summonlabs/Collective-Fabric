@@ -380,8 +380,8 @@ std::size_t datatype_size_bytes(Datatype d) noexcept {
 
 bool reduction_is_applicable(CollectiveKind kind, ReductionOp op) noexcept {
   if (op == ReductionOp::NONE) {
-    // BARRIER and BROADCAST carry no reduction; REDUCE-family ops require one.
-    return kind == CollectiveKind::BARRIER || kind == CollectiveKind::BROADCAST;
+    // BARRIER, BROADCAST and ALL_GATHER carry no reduction; REDUCE-family ops require one.
+    return kind == CollectiveKind::BARRIER || kind == CollectiveKind::BROADCAST || kind == CollectiveKind::ALL_GATHER;
   }
   // REDUCE, ALL_REDUCE, REDUCE_SCATTER require a reduction.
   return kind == CollectiveKind::REDUCE || kind == CollectiveKind::ALL_REDUCE ||
@@ -389,8 +389,11 @@ bool reduction_is_applicable(CollectiveKind kind, ReductionOp op) noexcept {
 }
 
 bool datatype_is_supported(CollectiveKind kind, Datatype d) noexcept {
-  (void)kind; (void)d;
-  return true;  // all defined datatypes are supported by the reference backend
+  if (datatype_size_bytes(d) == 0) return false;
+  // Bytes can be moved but not reduced.
+  const bool reduces = kind == CollectiveKind::REDUCE || kind == CollectiveKind::ALL_REDUCE ||
+                       kind == CollectiveKind::REDUCE_SCATTER;
+  return !(reduces && d == Datatype::BYTE);
 }
 
 } // namespace collectivefabric

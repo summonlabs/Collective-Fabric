@@ -63,7 +63,7 @@ int run_coordinator(const Args& a) {
   collectivefabric_tools::TcpListener listener;
   std::string err;
   if (!listener.listen_port(a.port, err)) { logline("COORD ERROR listen " + err); return 1; }
-  logline("COORD listening port=" + std::to_string(a.port));
+  logline("COORD listening port=" + std::to_string(listener.port()));
 
   Runtime rt;
   auto backend = std::make_shared<ReferenceBackend>(BackendId(1), BackendGeneration(1));
@@ -95,6 +95,7 @@ int run_coordinator(const Args& a) {
     if (!r.u64(boot) || !r.string(name)) { logline("COORD HELLO decode failed"); return 1; }
     if (!ch->recv(f, reason)) { logline("COORD JOIN read failed " + reason); return 1; }
     if (f.kind != ProtocolMessageKind::JOIN_GROUP) { logline("COORD expected JOIN_GROUP"); return 1; }
+    AuthClaim join; if (!dec_auth(f.payload, join) || join.boot != boot) { logline("COORD JOIN_GROUP of another incarnation"); return 1; }
     WorkerState w;
     w.ch = std::move(ch); w.boot = boot; w.name = name; w.joined = true;
     workers.push_back(std::move(w));
@@ -118,7 +119,7 @@ int run_coordinator(const Args& a) {
     if (!w.ch->recv(f, reason)) { logline("COORD barrier read failed " + reason); return 1; }
     if (f.kind != ProtocolMessageKind::BARRIER) { logline("COORD expected BARRIER"); return 1; }
     AuthClaim c; if (!dec_auth(f.payload, c)) { logline("COORD barrier auth decode failed"); return 1; }
-    if (c.group_gen != 1 || c.epoch != 1) { logline("COORD barrier stale auth rejected"); return 1; }
+    if (c.group_gen != 1 || c.epoch != 1 || c.boot != w.boot) { logline("COORD barrier stale auth rejected"); return 1; }
   }
   for (auto& w : workers) {
     Frame ack; ack.kind = ProtocolMessageKind::COMPLETE; ack.payload = enc_simple(1, 1);
@@ -129,12 +130,15 @@ int run_coordinator(const Args& a) {
   // DONE: the collective ran and every rank acknowledged the result.
   // LOST: a member was lost; its channel is closed so it is dropped at regroup.
   enum class Outcome { DONE, LOST, FAILED };
-  auto run_allreduce = [&](std::uint64_t gen, const std::string& label) -> Outcome {
+  // Every collective of a group generation has a collective generation of its own, so nothing left
+  // over from an earlier one is ever taken for this one.
+  auto run_allreduce = [&](std::uint64_t gen, std::uint64_t collective_gen, const std::string& label) -> Outcome {
+    const std::uint64_t started_us = clock::steady_us();
     const std::uint64_t count = 4;
     Frame req; req.kind = ProtocolMessageKind::REQUEST_COLLECTIVE;
     Desc d; d.kind = (std::uint8_t)CollectiveKind::ALL_REDUCE; d.datatype = (std::uint8_t)Datatype::FLOAT32;
     d.reduction = (std::uint8_t)ReductionOp::SUM; d.element_count = count; d.root = 0; d.rank_count = 2;
-    d.group_id = group_id; d.group_gen = gen; d.collective_gen = 1; d.epoch = rt.authority().epoch.value();
+    d.group_id = group_id; d.group_gen = gen; d.collective_gen = collective_gen; d.epoch = rt.authority().epoch.value();
     d.attempt_gen = 1; d.dispatch_gen = 1;
     req.payload = enc_desc(d);
     std::vector<std::vector<std::uint8_t>> inputs(2);
@@ -164,6 +168,7 @@ int run_coordinator(const Args& a) {
                   " epoch=" + std::to_string(claim.epoch) + " group_gen=" + std::to_string(claim.group_gen));
           continue;
         }
+        if (bytes.size() != count * sizeof(float)) { logline(label + " contribution size mismatch"); return Outcome::FAILED; }
         inputs[w.rank] = std::vector<std::uint8_t>(bytes.begin(), bytes.end());
         logline(label + " rank=" + std::to_string(w.rank) + " contribution bytes=" + std::to_string(inputs[w.rank].size()));
         break;
@@ -175,7 +180,7 @@ int run_coordinator(const Args& a) {
     ReferenceEngine::execute(CollectiveKind::ALL_REDUCE, ReductionOp::SUM, Datatype::FLOAT32, count, 0, 2, spans, outputs);
     for (auto& w : workers) {
       Frame res; res.kind = ProtocolMessageKind::RESULT;
-      AuthClaim a; a.epoch = d.epoch; a.boot = w.boot; a.group_gen = gen; a.collective_gen = 1; a.attempt_gen = 1; a.dispatch_gen = 1;
+      AuthClaim a; a.epoch = d.epoch; a.boot = w.boot; a.group_gen = gen; a.collective_gen = collective_gen; a.attempt_gen = 1; a.dispatch_gen = 1;
       res.payload = enc_blob(a, outputs[0]);
       w.ch->send(res);
     }
@@ -188,15 +193,17 @@ int run_coordinator(const Args& a) {
         return Outcome::LOST;
       }
       if (f.kind != ProtocolMessageKind::COMPLETE) { logline(label + " expected COMPLETE"); return Outcome::FAILED; }
+      AuthClaim done; const AuthClaim expected{d.epoch, w.boot, gen, collective_gen, 1, 1};
+      if (!dec_auth(f.payload, done) || !same_claim(done, expected)) { logline(label + " COMPLETE of another collective"); return Outcome::FAILED; }
     }
     float s = ((float*)outputs[0].data())[0];
     logline(label + " DONE sum=" + std::to_string(s));
     // record measurement + accounting
     CollectiveMeasurement m;
     m.id = MeasurementId(1000 + gen);
-    m.collective = CollectiveId(1); m.collective_generation = CollectiveGeneration(gen);
-    m.group_generation = GroupGeneration(gen); m.algorithm = Algorithm::RING; m.backend = BackendId(1);
-    m.rank_count = 2; m.payload_bytes = count * 4; m.wall_time_us = 1; m.success = true;
+    m.collective = CollectiveId(1); m.collective_generation = CollectiveGeneration(collective_gen);
+    m.group_generation = GroupGeneration(gen); m.algorithm = Algorithm::REDUCE_BROADCAST; m.backend = BackendId(1);
+    m.rank_count = 2; m.payload_bytes = count * 4; m.wall_time_us = clock::steady_us() - started_us; m.success = true;
     m.topology_generation = topo.generation(); m.provenance = MeasurementProvenance::MEASURED;
     m.freshness = MeasurementFreshness::CURRENT; m.timestamp_utc_ns = clock::wall_ns();
     m.measurement_generation = MeasurementGeneration(gen); m.source = make_source("host-staged tcp", ProvenanceKind::MEASURED);
@@ -204,7 +211,7 @@ int run_coordinator(const Args& a) {
     return Outcome::DONE;
   };
 
-  if (run_allreduce(1, "PHASE_ALLREDUCE") != Outcome::DONE) { logline("COORD all-reduce gen=1 did not complete"); return 1; }
+  if (run_allreduce(1, 1, "PHASE_ALLREDUCE") != Outcome::DONE) { logline("COORD all-reduce gen=1 did not complete"); return 1; }
   logline("PHASE_ALLREDUCE_DONE gen=1");
 
   // ---- SAVE ---------------------------------------------------------------
@@ -246,7 +253,7 @@ int run_coordinator(const Args& a) {
   // ---- begin another collective with live authority; worker A will die ----
   logline("PHASE_BEGIN_LIVE_COLLECTIVE");
   // blocks; driver kills worker A
-  if (run_allreduce(1, "PHASE_LOSS") != Outcome::LOST) { logline("COORD expected the loss of a worker"); return 1; }
+  if (run_allreduce(1, 2, "PHASE_LOSS") != Outcome::LOST) { logline("COORD expected the loss of a worker"); return 1; }
   logline("PHASE_LOSS_DETECTED");
 
   // ---- reconfigure --------------------------------------------------------
@@ -269,6 +276,7 @@ int run_coordinator(const Args& a) {
     std::uint64_t boot; std::string name;
     if (!r.u64(boot) || !r.string(name)) { logline("COORD HELLO decode failed for A'"); return 1; }
     if (!ch->recv(f, reason) || f.kind != ProtocolMessageKind::JOIN_GROUP) { logline("COORD expected JOIN_GROUP from A'"); return 1; }
+    AuthClaim join; if (!dec_auth(f.payload, join) || join.boot != boot) { logline("COORD JOIN_GROUP of another incarnation"); return 1; }
     WorkerState w; w.ch = std::move(ch); w.boot = boot; w.name = name; w.joined = true;
     workers.push_back(std::move(w));
     logline("COORD new worker boot=" + std::to_string(boot));
@@ -337,7 +345,7 @@ int run_coordinator(const Args& a) {
   // ---- fresh collective on group gen 2 ------------------------------------
   st = build_state();
   Store::save(a.statefile + ".before2", st);
-  if (run_allreduce(2, "PHASE_ALLREDUCE2") != Outcome::DONE) { logline("COORD all-reduce gen=2 did not complete"); return 1; }
+  if (run_allreduce(2, 1, "PHASE_ALLREDUCE2") != Outcome::DONE) { logline("COORD all-reduce gen=2 did not complete"); return 1; }
   logline("PHASE_ALLREDUCE_DONE gen=2");
 
   st = build_state();
@@ -373,31 +381,47 @@ int run_recover(const Args& a) {
     logline("RECOVERY loaded groups=" + std::to_string(state.groups.size()) +
             " measurements=" + std::to_string(state.measurements.size()) +
             " epoch=" + std::to_string(state.epoch.value()));
-    if (state.groups.empty()) { logline("RECOVERY_DONE"); return 1; }
+    if (state.groups.empty()) { logline("RECOVERY_ERROR no group in the state"); return 1; }
+    // The epoch starts anew, no incarnation is live, and measurements require revalidation.
+    const PersistentState taken = Store::recovered(state);
     Runtime rt;
     auto backend = std::make_shared<ReferenceBackend>(BackendId(1), BackendGeneration(1));
     rt.register_backend(backend);
-    rt.authority().epoch = state.epoch;
-    rt.set_live_boot(WorkerBootId{});  // recovered live authority cleared
-    rebuild_runtime(state, rt);
+    rt.authority().epoch = taken.epoch;
+    rt.set_live_boot(taken.live_boot);
+    rebuild_runtime(taken, rt);
     std::size_t forced_reval = 0;
-    for (const auto& pm : state.measurements)
-      if (pm.freshness == MeasurementFreshness::CURRENT) ++forced_reval;
+    for (const auto& pm : taken.measurements) {
+      CollectiveMeasurement m;
+      m.id = pm.id; m.collective = pm.collective; m.collective_generation = pm.collective_generation;
+      m.group_generation = pm.group_generation; m.algorithm = pm.algorithm; m.backend = pm.backend;
+      m.rank_count = pm.rank_count; m.payload_bytes = pm.payload_bytes; m.wall_time_us = pm.wall_time_us;
+      m.provenance = pm.provenance; m.freshness = pm.freshness; m.timestamp_utc_ns = pm.timestamp_ns;
+      m.measurement_generation = pm.measurement_generation; m.success = pm.success;
+      rt.ingest_measurement(std::move(m));
+      if (rt.measurement(pm.id)->freshness == MeasurementFreshness::REVALIDATION_REQUIRED) ++forced_reval;
+    }
     logline("RECOVERY_MEASUREMENTS_REVALIDATION_REQUIRED forced=" + std::to_string(forced_reval));
     logline("RECOVERY_AUTHORITY_CLEARED");
 
     collectivefabric_tools::TcpListener listener;
     std::string err;
-    listener.listen_port(a.port, err);
+    if (!listener.listen_port(a.port, err)) { logline("RECOVERY_ERROR listen " + err); return 1; }
+    logline("RECOVERY listening port=" + std::to_string(listener.port()));
     std::vector<std::unique_ptr<FrameChannel>> chs;
     std::vector<std::uint64_t> boots;
     for (int i = 0; i < 2; ++i) {
       SOCKET s = listener.accept_client(err);
+      if (s == INVALID_SOCKET) { logline("RECOVERY_ERROR accept"); return 1; }
       auto ch = std::make_unique<FrameChannel>(s);
       Frame f; std::string reason;
-      if (!ch->recv(f, reason)) { logline("RECOVERY recv failed"); return 1; }
-      CanonicalReader r(f.payload); std::uint64_t boot; std::string name; r.u64(boot); r.string(name);
-      if (!ch->recv(f, reason)) return 1;
+      if (!ch->recv(f, reason) || f.kind != ProtocolMessageKind::HELLO) { logline("RECOVERY_ERROR expected HELLO"); return 1; }
+      CanonicalReader r(f.payload); std::uint64_t boot = 0; std::string name;
+      if (!r.u64(boot) || !r.string(name)) { logline("RECOVERY_ERROR HELLO decode"); return 1; }
+      AuthClaim join;
+      if (!ch->recv(f, reason) || f.kind != ProtocolMessageKind::JOIN_GROUP || !dec_auth(f.payload, join) || join.boot != boot) {
+        logline("RECOVERY_ERROR expected JOIN_GROUP"); return 1;
+      }
       boots.push_back(boot);
       logline("RECOVERY worker boot=" + std::to_string(boot));
       chs.push_back(std::move(ch));
@@ -420,34 +444,50 @@ int run_recover(const Args& a) {
       acc.payload = enc_rank_accept(rr, 2, 7, gen);
       chs[idx[rr]]->send(acc);
     }
-    for (auto& c : chs) { Frame f; std::string reason; c->recv(f, reason); }   // barrier
+    for (std::size_t rr = 0; rr < 2; ++rr) {  // barrier
+      Frame f; std::string reason; AuthClaim c;
+      if (!chs[idx[rr]]->recv(f, reason) || f.kind != ProtocolMessageKind::BARRIER || !dec_auth(f.payload, c) ||
+          c.boot != boots[idx[rr]] || c.group_gen != gen) { logline("RECOVERY_ERROR barrier"); return 1; }
+    }
     for (auto& c : chs) { Frame ack; ack.kind = ProtocolMessageKind::COMPLETE; ack.payload = enc_simple(1, 1); c->send(ack); }
     Frame req; req.kind = ProtocolMessageKind::REQUEST_COLLECTIVE;
     Desc d; d.kind = (std::uint8_t)CollectiveKind::ALL_REDUCE; d.datatype = (std::uint8_t)Datatype::FLOAT32;
     d.reduction = (std::uint8_t)ReductionOp::SUM; d.element_count = 4; d.rank_count = 2; d.group_id = 7;
-    d.group_gen = gen; d.collective_gen = 1; d.epoch = state.epoch.value(); d.attempt_gen = 1; d.dispatch_gen = 1;
+    d.group_gen = gen; d.collective_gen = 1; d.epoch = taken.epoch.value(); d.attempt_gen = 1; d.dispatch_gen = 1;
     req.payload = enc_desc(d);
     for (auto& c : chs) c->send(req);
     std::vector<std::vector<std::uint8_t>> held;
     std::vector<ReferenceEngine::Span> spans;
-    for (auto& c : chs) {
+    const auto claim_of = [&](std::size_t rr) { return AuthClaim{d.epoch, boots[idx[rr]], gen, 1, 1, 1}; };
+    for (std::size_t rr = 0; rr < 2; ++rr) {  // in rank order
       Frame f; std::string reason;
-      if (!c->recv(f, reason)) { logline("RECOVERY contrib recv failed"); return 1; }
-      CanonicalReader rr(f.payload); AuthClaim tmp; std::span<const std::uint8_t> bytes;
-      rr.u64(tmp.epoch); rr.u64(tmp.boot); rr.u64(tmp.group_gen); rr.u64(tmp.collective_gen);
-      rr.u64(tmp.attempt_gen); rr.u64(tmp.dispatch_gen); rr.bytes(bytes);
+      if (!chs[idx[rr]]->recv(f, reason) || f.kind != ProtocolMessageKind::CONTRIBUTION) { logline("RECOVERY_ERROR contribution"); return 1; }
+      CanonicalReader r(f.payload); AuthClaim c; std::span<const std::uint8_t> bytes;
+      if (!(r.u64(c.epoch) && r.u64(c.boot) && r.u64(c.group_gen) && r.u64(c.collective_gen) && r.u64(c.attempt_gen) &&
+            r.u64(c.dispatch_gen) && r.bytes(bytes)) || !same_claim(c, claim_of(rr)) || bytes.size() != 16) {
+        logline("RECOVERY_ERROR contribution of another collective"); return 1;
+      }
       held.push_back(std::vector<std::uint8_t>(bytes.begin(), bytes.end()));
     }
     for (auto& in : held) spans.push_back(ReferenceEngine::Span{in.data(), in.size()});
     std::vector<std::vector<std::uint8_t>> outputs;
     ReferenceEngine::execute(CollectiveKind::ALL_REDUCE, ReductionOp::SUM, Datatype::FLOAT32, 4, 0, 2, spans, outputs);
-    for (auto& c : chs) { Frame res; res.kind = ProtocolMessageKind::RESULT; res.payload = enc_blob(AuthClaim{}, outputs[0]); c->send(res); }
-    for (auto& c : chs) { Frame f; std::string reason; c->recv(f, reason); }
+    for (std::size_t rr = 0; rr < 2; ++rr) {
+      Frame res; res.kind = ProtocolMessageKind::RESULT; res.payload = enc_blob(claim_of(rr), outputs[rr]);
+      chs[idx[rr]]->send(res);
+    }
+    for (std::size_t rr = 0; rr < 2; ++rr) {
+      Frame f; std::string reason; AuthClaim c;
+      if (!chs[idx[rr]]->recv(f, reason) || f.kind != ProtocolMessageKind::COMPLETE || !dec_auth(f.payload, c) || !same_claim(c, claim_of(rr))) {
+        logline("RECOVERY_ERROR completion"); return 1;
+      }
+    }
     logline("RECOVERY_ALLREDUCE_DONE sum=" + std::to_string(((float*)outputs[0].data())[0]));
     logline("RECOVERY_DONE");
     listener.close();
   } catch (const std::exception& e) {
     logline(std::string("RECOVERY_ERROR ") + e.what());
+    return 1;
   }
   collectivefabric_tools::winsock_cleanup();
   if (g_logh != (HANDLE)-1) CloseHandle(g_logh);
@@ -463,11 +503,20 @@ int main(int argc, char** argv) {
       if (arg == flag && i + 1 < argc) return argv[++i];
       return "";
     };
-    if (arg == "--port") a.port = (unsigned short)atoi(next("--port").c_str());
+    if (arg == "--port") {
+      const auto port = collectivefabric_mp::parse_number(next("--port"), 65535);
+      if (!port) { printf("COORD invalid port\n"); return 1; }
+      a.port = static_cast<unsigned short>(*port);
+    }
     else if (arg == "--statefile") a.statefile = next("--statefile");
     else if (arg == "--logfile") a.logfile = next("--logfile");
     else if (arg == "--scenario") a.phases = next("--scenario");
   }
-  if (a.phases == "recover") return collectivefabric_mp::run_recover(a);
-  return collectivefabric_mp::run_coordinator(a);
+  try {
+    if (a.phases == "recover") return collectivefabric_mp::run_recover(a);
+    return collectivefabric_mp::run_coordinator(a);
+  } catch (const std::exception& e) {
+    collectivefabric_mp::logline(std::string("COORD ERROR ") + e.what());
+    return 1;
+  }
 }

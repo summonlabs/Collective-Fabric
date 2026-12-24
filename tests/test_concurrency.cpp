@@ -50,7 +50,7 @@ int main() {
         std::vector<std::vector<std::uint8_t>> inputs;
         inputs.push_back(std::vector<std::uint8_t>(reinterpret_cast<std::uint8_t*>(a.data()), reinterpret_cast<std::uint8_t*>(a.data()+4)));
         inputs.push_back(std::vector<std::uint8_t>(reinterpret_cast<std::uint8_t*>(b.data()), reinterpret_cast<std::uint8_t*>(b.data()+4)));
-        auto mid = rt.execute_collective(eid, inputs);
+        if (rt.execute_collective(eid, inputs).is_null()) failed = true;
         auto outs = rt.outputs(eid);
         if (outs.size() == 2 && ((const float*)outs[0].data())[0] == 11.0f) ++success;
         else failed = true;

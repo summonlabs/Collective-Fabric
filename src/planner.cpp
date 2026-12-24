@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -95,6 +96,16 @@ bool algorithm_feasible(CollectiveKind kind, Algorithm a) {
   return false;
 }
 
+// The transport of the plan: the first required one the backend has, or host memory when the
+// descriptor requires none. nullopt when the requirement cannot be met.
+std::optional<TransportClass> select_transport(const PlannerInput& in) {
+  const auto& required = in.descriptor->constraints();
+  for (const auto t : required)
+    if (in.backend->supports_transport(t)) return t;
+  if (required.empty() && in.backend->supports_transport(TransportClass::HOST_MEMORY)) return TransportClass::HOST_MEMORY;
+  return std::nullopt;
+}
+
 std::string build_explanation(const CollectiveDescriptor& d, const PathModel& chosen,
                               std::uint64_t n, std::uint64_t p, const PlannerInput& in,
                               Algorithm selected) {
@@ -125,9 +136,15 @@ std::vector<Planner::Candidate> Planner::candidates(const PlannerInput& in) cons
                            d.kind() == CollectiveKind::ALL_REDUCE)
                           ? d.element_byte_count()
                           : d.aggregate_byte_count(n);
-  const bool any_transport_ok = in.backend->supports_transport(TransportClass::HOST_MEMORY);
+  const auto transport = select_transport(in);
+  const bool backend_ok = d.requested_backend().is_null() || d.requested_backend() == in.backend->id;
+  const bool in_place_ok = d.in_place() == InPlace::OUT_OF_PLACE || in.backend->supports_in_place;
   const bool rank_ok = !in.backend->maximum_rank_count || n <= *in.backend->maximum_rank_count;
-  const bool buffer_ok = d.input_placement() == BufferPlacement::HOST && in.backend->supports_host_buffers;
+  const auto placed = [&](BufferPlacement b) {
+    return (b == BufferPlacement::HOST && in.backend->supports_host_buffers) ||
+           (b == BufferPlacement::DEVICE && in.backend->supports_device_buffers);
+  };
+  const bool buffer_ok = placed(d.input_placement()) && placed(d.output_placement());
 
   for (Algorithm a : {Algorithm::DIRECT, Algorithm::RING, Algorithm::TREE, Algorithm::RECURSIVE_DOUBLING,
                       Algorithm::REDUCE_BROADCAST, Algorithm::HIERARCHICAL, Algorithm::BACKEND_DEFAULT, Algorithm::UNKNOWN}) {
@@ -137,6 +154,9 @@ std::vector<Planner::Candidate> Planner::candidates(const PlannerInput& in) cons
     if (!algorithm_feasible(d.kind(), a)) {
       c.feasible = false;
       c.reject_reason = "algorithm not applicable to collective kind";
+    } else if (!backend_ok) {
+      c.feasible = false;
+      c.reject_reason = "requested backend is not the available one";
     } else if (!in.backend->supports_kind(d.kind())) {
       c.feasible = false;
       c.reject_reason = "backend does not support collective kind";
@@ -146,16 +166,19 @@ std::vector<Planner::Candidate> Planner::candidates(const PlannerInput& in) cons
     } else if (is_reduce_family(d.kind()) && !in.backend->supports_reduction(d.reduction())) {
       c.feasible = false;
       c.reject_reason = "backend does not support reduction";
-    } else if (!any_transport_ok) {
+    } else if (!transport) {
       c.feasible = false;
-      c.reject_reason = "no compatible host transport";
+      c.reject_reason = d.constraints().empty() ? "no compatible host transport" : "backend supports none of the required transports";
+    } else if (!in_place_ok) {
+      c.feasible = false;
+      c.reject_reason = "backend does not support in-place buffers";
     } else if (!rank_ok) {
       c.feasible = false;
       c.reject_reason = "rank count exceeds backend maximum";
     } else if (!buffer_ok) {
       c.feasible = false;
       c.reject_reason = "backend does not support requested buffer placement";
-    } else if (a == Algorithm::HIERARCHICAL && in.topology && in.topology->node_count() < 2) {
+    } else if (a == Algorithm::HIERARCHICAL && (!in.topology || in.topology->node_count() < 2)) {
       c.feasible = false;
       c.reject_reason = "topology contains no inter-node subgroup boundary";
     }
@@ -235,7 +258,7 @@ CollectivePlan Planner::plan(const PlannerInput& in) const {
   CollectivePlan plan;
   plan.set_algorithm(best->algorithm);
   plan.set_backend(in.backend->id);
-  plan.set_transport(TransportClass::HOST_MEMORY);
+  plan.set_transport(select_transport(in).value_or(TransportClass::UNKNOWN));
   plan.set_expected_steps(pm.steps);
   plan.set_expected_byte_movement(pm.movement);
   {
@@ -249,7 +272,7 @@ CollectivePlan Planner::plan(const PlannerInput& in) const {
   plan.set_topology_generation(in.topology ? in.topology->generation() : TopologyGeneration{});
   plan.set_collective_generation(d.collective_generation());
   plan.set_backend_generation(in.backend->generation);
-  plan.set_health_generation(in.path_health ? HealthGeneration(1) : HealthGeneration{});
+  plan.set_health_generation(in.path_health ? in.path_health_generation : HealthGeneration{});
   plan.set_source(make_source("deterministic planner selection", ProvenanceKind::DERIVED));
 
   plan.add_factor(DecisionFactor{"collective_kind", static_cast<double>(static_cast<int>(d.kind())), "enum", true,
@@ -270,6 +293,8 @@ CollectivePlan Planner::plan(const PlannerInput& in) const {
     plan.add_factor(DecisionFactor{"measured_latency_ns", static_cast<double>(*in.measured_latency_ns), "ns", false, "measured"});
   else
     plan.add_factor(DecisionFactor{"measured_latency_ns", 0, "unknown", false, "not measured; latency UNKNOWN"});
+  plan.add_factor(DecisionFactor{"path_health", static_cast<double>(static_cast<int>(in.path_health.value_or(HealthState::UNKNOWN))),
+    "enum", false, std::string(health_state_to_string(in.path_health.value_or(HealthState::UNKNOWN)))});
   if (in.topology) {
     plan.add_factor(DecisionFactor{"topology_diameter_nodes", static_cast<double>(in.topology->node_count()), "nodes", false,
       "distinct nodes in topology"});
@@ -286,6 +311,7 @@ CollectivePlan Planner::plan(const PlannerInput& in) const {
   bool overlap = true;
   std::string overlap_reason = "independent stream/queue semantics; no in-place hazard identified";
   if (!in.backend->supports_nonblocking_progress) { overlap = false; overlap_reason = "backend has no nonblocking progress"; }
+  if (d.in_place() == InPlace::IN_PLACE) { overlap = false; overlap_reason = "in-place buffers are read and written by the collective"; }
   if (!in.backend->supports_host_buffers && d.input_placement() == BufferPlacement::DEVICE) {
     overlap = false; overlap_reason = "device buffer backend requires binding";
   }

@@ -51,7 +51,10 @@ public:
     sock_ = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (sock_ == INVALID_SOCKET) { err = "socket failed"; return false; }
     int one = 1;
-    ::setsockopt(sock_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
+    // On Windows SO_REUSEADDR would let a second coordinator share the port.
+    if (::setsockopt(sock_, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&one), sizeof(one)) == SOCKET_ERROR) {
+      err = "setsockopt failed"; ::closesocket(sock_); sock_ = INVALID_SOCKET; return false;
+    }
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = ::htons(port);
@@ -60,8 +63,14 @@ public:
       err = "bind failed"; ::closesocket(sock_); sock_ = INVALID_SOCKET; return false;
     }
     if (::listen(sock_, 8) == SOCKET_ERROR) { err = "listen failed"; ::closesocket(sock_); sock_ = INVALID_SOCKET; return false; }
+    int len = static_cast<int>(sizeof(addr));  // port 0 was replaced by a free one
+    if (::getsockname(sock_, reinterpret_cast<sockaddr*>(&addr), &len) == SOCKET_ERROR) {
+      err = "getsockname failed"; ::closesocket(sock_); sock_ = INVALID_SOCKET; return false;
+    }
+    port_ = ::ntohs(addr.sin_port);
     return true;
   }
+  unsigned short port() const noexcept { return port_; }
   SOCKET accept_client(std::string& err) {
     sockaddr_in caddr{};
     int clen = sizeof(caddr);
@@ -78,6 +87,7 @@ public:
 
 private:
   SOCKET sock_ = INVALID_SOCKET;
+  unsigned short port_ = 0;
 };
 
 class TcpConnection {

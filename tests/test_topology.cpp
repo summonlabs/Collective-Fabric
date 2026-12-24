@@ -41,7 +41,7 @@ int main() {
   Topology t2(TopologyGeneration(2));
   t2.set_provenance(TopologyProvenance::SYNTHETIC);
   auto m = t2.add_node("x");
-  auto da = t2.add_device(m, "a", true, 120);
+  t2.add_device(m, "a", true, 120);
   CF_CHECK(t2.digest() != t.digest());
 
   CF_FINISH("test_topology");

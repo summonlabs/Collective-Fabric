@@ -30,12 +30,19 @@ private:
 };
 
 #ifndef __CUDACC__
+} // namespace collectivefabric
+
+// Specialised in namespace std itself: only an enclosing namespace may do that.
+namespace std {
 template <typename Tag, typename UInt>
-struct std::hash<collectivefabric::StrongId<Tag, UInt>> {
+struct hash<collectivefabric::StrongId<Tag, UInt>> {
   std::size_t operator()(const collectivefabric::StrongId<Tag, UInt>& v) const noexcept {
     return std::hash<UInt>{}(v.raw());
   }
 };
+} // namespace std
+
+namespace collectivefabric {
 #endif
 
 template <typename Tag, typename UInt>

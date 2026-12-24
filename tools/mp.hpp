@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -41,6 +42,24 @@ struct AuthClaim {
   std::uint64_t dispatch_gen = 0;
 };
 
+inline bool same_claim(const AuthClaim& a, const AuthClaim& b) {
+  return a.epoch == b.epoch && a.boot == b.boot && a.group_gen == b.group_gen && a.collective_gen == b.collective_gen &&
+         a.attempt_gen == b.attempt_gen && a.dispatch_gen == b.dispatch_gen;
+}
+
+// A complete decimal number up to `max`; nullopt for anything else.
+inline std::optional<std::uint64_t> parse_number(const std::string& s, std::uint64_t max) {
+  if (s.empty()) return std::nullopt;
+  std::uint64_t v = 0;
+  for (char c : s) {
+    if (c < '0' || c > '9') return std::nullopt;
+    const std::uint64_t digit = static_cast<std::uint64_t>(c - '0');
+    if (v > (max - digit) / 10) return std::nullopt;
+    v = v * 10 + digit;
+  }
+  return v;
+}
+
 // A blocking frame channel over a socket. Serializes writes; reads frames
 // frame-by-frame and reports disconnects / corruption.
 class FrameChannel {
@@ -48,6 +67,7 @@ public:
   explicit FrameChannel(SOCKET s) : conn_(s) {}
 
   bool send(const Frame& f) {
+    if (f.payload.size() > COLLECTIVEFABRIC_PROTOCOL_MAX_PAYLOAD) return false;  // the peer would refuse it
     auto bytes = Protocol::encode(f);
     return conn_.send_all(bytes.data(), bytes.size());
   }

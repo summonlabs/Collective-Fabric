@@ -63,12 +63,19 @@ constexpr Generation<Tag> make_generation(std::uint64_t v) noexcept {
 }
 
 #ifndef __CUDACC__
+} // namespace collectivefabric
+
+// Specialised in namespace std itself: only an enclosing namespace may do that.
+namespace std {
 template <typename Tag>
-struct std::hash<collectivefabric::Generation<Tag>> {
+struct hash<collectivefabric::Generation<Tag>> {
   std::size_t operator()(const collectivefabric::Generation<Tag>& g) const noexcept {
     return std::hash<std::uint64_t>{}(g.value());
   }
 };
+} // namespace std
+
+namespace collectivefabric {
 #endif
 
 #define COLLECTIVEFABRIC_GEN(TAG) \
